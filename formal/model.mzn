@@ -1,4 +1,4 @@
-﻿% The Formaliser's Gauntlet - reconciled night-shift assignment model
+% The Formaliser's Gauntlet - reconciled night-shift assignment model
 % Instance token: FG-4B7194D011
 % Solver: MiniZinc (Gecode) - solve minimize total_cost;
 % Jobs: J1 J2 J3 J4 J5 J6 J7 J8 J9 J10 J11 J12 J13 J14 J15 J16 J17 J18
@@ -6,6 +6,10 @@
 % Reconciled rules: Brief Section A (capacity <= 4), Section B clearances,
 % Section C separations, Section D tier precedence, Section E2 (M1 exactly 3),
 % Section G waives Section F (J10 stays cleared for M4). Section E ignored.
+
+% Job identifiers (J1..J18) and line identifiers (M1..M6) for instance FG-4B7194D011
+array[1..18] of string: JOB_IDS = ["J1","J2","J3","J4","J5","J6","J7","J8","J9","J10","J11","J12","J13","J14","J15","J16","J17","J18"];
+array[1..6] of string: LINE_IDS = ["M1","M2","M3","M4","M5","M6"];
 
 int: N_JOBS = 18;
 int: N_LINES = 6;
