@@ -241,6 +241,8 @@ class Net(nn.Module):
                 for k in ("stride", "pad", "groups"):
                     if l.get(k) is not None:
                         d[k] = l[k]
+            if l["op"] in ("dense", "scale"):
+                d["out"] = l["out"]
             if l["op"] in ("maxpool", "avgpool"):
                 d["size"] = l["size"]
             for key in ("weight", "bias"):
@@ -286,24 +288,32 @@ def spec_size(spec):
     return total
 
 
-def ds_spec(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu"):
+def ds_spec(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu", bias=True, bias_bits=None):
+    # bias_bits: list of 5 values (b0,b1,b2,b3,bd); None=no bias, int=bits
+    if bias_bits is None:
+        bias_bits = [bbits if bias else None] * 5
+    def add_bias(d, idx):
+        if bias_bits[idx] is not None:
+            d["bias"] = "b" + d["weight"]
+            d["bbits"] = bias_bits[idx]
+        return d
     L = [
-        {"op": "conv", "in": 1, "out": C1, "k": k1, "pad": k1 // 2, "weight": "w0", "bits": bits, "bias": "b0", "bbits": bbits},
+        add_bias({"op": "conv", "in": 1, "out": C1, "k": k1, "pad": k1 // 2, "weight": "w0", "bits": bits}, 0),
         {"op": act}, {"op": "maxpool", "size": 2},
-        {"op": "conv", "in": C1, "out": C1, "k": k2, "pad": k2 // 2, "groups": C1, "weight": "w1", "bits": bits, "bias": "b1", "bbits": bbits},
+        add_bias({"op": "conv", "in": C1, "out": C1, "k": k2, "pad": k2 // 2, "groups": C1, "weight": "w1", "bits": bits}, 1),
         {"op": act},
-        {"op": "conv", "in": C1, "out": C2, "k": 1, "weight": "w2", "bits": bits, "bias": "b2", "bbits": bbits},
+        add_bias({"op": "conv", "in": C1, "out": C2, "k": 1, "weight": "w2", "bits": bits}, 2),
         {"op": act},
-        {"op": "conv", "in": C2, "out": C2, "k": k2, "pad": k2 // 2, "groups": C2, "weight": "w3", "bits": bits, "bias": "b3", "bbits": bbits},
+        add_bias({"op": "conv", "in": C2, "out": C2, "k": k2, "pad": k2 // 2, "groups": C2, "weight": "w3", "bits": bits}, 3),
         {"op": act},
         {"op": pool + "pool", "size": "all"},
-        {"op": "dense", "in": C2, "out": 10, "weight": "wd", "bits": bits, "bias": "bd", "bbits": bbits},
+        add_bias({"op": "dense", "in": C2, "out": 10, "weight": "wd", "bits": bits}, 4),
     ]
     return L
 
 
-def ds_spec_act(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu"):
-    return ds_spec(C1, C2, bits=bits, bbits=bbits, pool=pool, k1=k1, k2=k2, act=act)
+def ds_spec_act(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu", bias=True, bias_bits=None):
+    return ds_spec(C1, C2, bits=bits, bbits=bbits, pool=pool, k1=k1, k2=k2, act=act, bias=bias, bias_bits=bias_bits)
 
 
 def shared_spec(
@@ -575,6 +585,19 @@ def run_train(
 if __name__ == "__main__":
     xb_g, yb_g, xc_g, yc_global, cls_idx_g, xt, yt = prepare_data()
     print("data", xc_g.shape, "test", xt.shape, flush=True)
+    for n in ["test-images-idx3-ubyte.gz", "test-labels-idx1-ubyte.gz"]:
+        dl(BASE_BC + n, os.path.join(DATA_DIR, "emnist-byclass-" + n))
+    xct, yct = load_idx("emnist-byclass", "test", CHARS)
+    bc_sel = []
+    for c in range(10):
+        ci = torch.nonzero(yct == c, as_tuple=False).flatten()
+        if len(ci) > 400:
+            ci = ci[torch.randperm(len(ci))[:400]]
+        bc_sel.append(ci)
+    bc_idx = torch.cat(bc_sel)
+    xbc, ybc = xct[bc_idx].contiguous(), yct[bc_idx].contiguous()
+    print("bc_test_bal", xbc.shape, flush=True)
+
     tspec = [
         {"op": "conv", "in": 1, "out": 32, "k": 3, "pad": 1, "weight": "c1w", "bias": "c1b", "bits": 8, "bbits": 8},
         {"op": "relu"}, {"op": "maxpool", "size": 2},
@@ -584,56 +607,65 @@ if __name__ == "__main__":
         {"op": "relu"}, {"op": "maxpool", "size": "all"},
         {"op": "dense", "in": 64, "out": 10, "weight": "dw", "bias": "db", "bits": 8, "bbits": 8},
     ]
-    teacher, _ = run_train(tspec, xt, yt, steps=5000, teacher=None, kd=0, fkd=0, float_mode=True, lr=2e-3, tag="TEACHER", log_every=2500)
+    teacher, _ = run_train(tspec, xt, yt, steps=9000, teacher=None, kd=0, fkd=0, float_mode=True, lr=2e-3, tag="TEACHER", log_every=3000)
+    teacher.eval()
     with torch.no_grad():
-        ta = sum((teacher(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(3)) / 3
+        ta = sum((teacher(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(5)) / 5
     print("TEACHER ACC", round(ta, 4), flush=True)
 
-    archs = [
-        ("C14_20_relu", 14, 20, "relu"),
-        ("C14_20_tanh", 14, 20, "tanh"),
-        ("C16_24_relu", 16, 24, "relu"),
-        ("C18_26_tanh", 18, 26, "tanh"),
-        ("C20_28_relu", 20, 28, "relu"),
-    ]
-    best_le1500 = (-1, None, None)
-    best_any = (-1, None, None)
+    # jobs: (name, C1, C2, act, float_key, spec, qat_steps, qat_lr)
+    jobs = []
+    jobs.append(("C16_24_tanh_b4bb4", 16, 24, "tanh", "A", ds_spec_act(16, 24, bits=4, bbits=4, act="tanh"), 14000, 3e-4))
+    jobs.append(("C17_26_tanh_b4bb3", 17, 26, "tanh", "B", ds_spec_act(17, 26, bits=4, bbits=3, act="tanh"), 16000, 3e-4))
+    jobs.append(("C17_25_tanh_b4bb4", 17, 25, "tanh", "C", ds_spec_act(17, 25, bits=4, bbits=4, act="tanh"), 14000, 3e-4))
+    jobs.append(("C18_26_tanh_b4_bb3_part", 18, 26, "tanh", "D", ds_spec_act(18, 26, bits=4, act="tanh", bias_bits=[3, None, 3, None, 3]), 14000, 3e-4))
+    jobs.append(("C18_26_tanh_b4_nobias", 18, 26, "tanh", "D", ds_spec_act(18, 26, bits=4, act="tanh", bias=False), 12000, 3e-4))
+    jobs.append(("C16_24_relu_b4bb4", 16, 24, "relu", "E", ds_spec_act(16, 24, bits=4, bbits=4, act="relu"), 12000, 3e-4))
+    archs = {
+        "A": (16, 24, "tanh"),
+        "B": (17, 26, "tanh"),
+        "C": (17, 25, "tanh"),
+        "D": (18, 26, "tanh"),
+        "E": (16, 24, "relu"),
+    }
+    fcache = {}
     results = []
-    for name, C1, C2, act in archs:
-        spf = ds_spec_act(C1, C2, bits=8, bbits=8, act=act)
-        fnet, _ = run_train(spf, xt, yt, steps=12000, teacher=teacher, kd=0.4, temp=1.5, fkd=0, float_mode=True, lr=2e-3, tag=name + "_F", log_every=6000)
-        fnet.eval()
-        with torch.no_grad():
-            fa = sum((fnet(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(5)) / 5
-        print(f"FLOAT {name} acc {fa:.4f}", flush=True)
-        fstate = {k: v.cpu() for k, v in fnet.state_dict().items()}
-        for bits in (5, 4):
-            sp = ds_spec_act(C1, C2, bits=bits, bbits=4, act=act)
-            sz = spec_size(sp)
-            if sz > 1500:
-                continue
-            tag = f"{name}_b{bits}_{sz}"
-            print(f"===== QAT {tag} =====", flush=True)
-            snet, best = run_train(sp, xt, yt, steps=8000, teacher=teacher, kd=0.4, temp=1.5, fkd=0,
-                                   init_state=fstate, lr=4e-4, tag=tag, log_every=2000)
-            if best[1] is None:
-                continue
-            model = best[1]
-            acc, per = eval_exact(model, xt, yt, draws=5)
-            szm = model_size(model)
-            rec = dict(tag=tag, size=szm, acc=acc, per=per, ops=count_ops(model), layers=len(model["layers"]))
-            results.append(rec)
-            print("RESULT", json.dumps(rec), flush=True)
-            if acc > best_le1500[0]:
-                best_le1500 = (acc, model, tag)
-            if acc > best_any[0]:
-                best_any = (acc, model, tag)
+    best700 = (-1, None, None)
+    best1500 = (-1, None, None)
+    for name, C1, C2, act, fkey, sp, ssteps, qlr in jobs:
+        sz = spec_size(sp)
+        if fkey not in fcache:
+            FC1, FC2, Fact = archs[fkey]
+            spf = ds_spec_act(FC1, FC2, bits=8, bbits=8, act=Fact, bias=True)
+            fnet, _ = run_train(spf, xt, yt, steps=14000, teacher=teacher, kd=0.4, temp=1.5, fkd=0, float_mode=True, lr=2e-3, tag=f"F_{fkey}_{FC1}_{FC2}_{Fact}", log_every=7000)
+            fnet.eval()
+            with torch.no_grad():
+                fa = sum((fnet(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(5)) / 5
+            print(f"FLOAT {fkey} C{FC1}_{FC2}_{Fact} acc {fa:.4f}", flush=True)
+            fcache[fkey] = {k: v.cpu() for k, v in fnet.state_dict().items()}
+        fstate = fcache[fkey]
+        print(f"===== QAT {name} size={sz} =====", flush=True)
+        snet, best = run_train(sp, xt, yt, steps=ssteps, teacher=teacher, kd=0.4, temp=1.5, fkd=0,
+                               init_state=fstate, lr=qlr, tag=name, log_every=2000)
+        if best[1] is None:
+            continue
+        model = best[1]
+        acc, per = eval_exact(model, xt, yt, draws=5)
+        accbc, perbc = eval_exact(model, xbc, ybc, draws=3)
+        szm = model_size(model)
+        rec = dict(name=name, size=szm, acc5=acc, acc_bc=accbc, per=per, ops=count_ops(model), layers=len(model["layers"]))
+        results.append(rec)
+        print("RESULT", json.dumps(rec), flush=True)
+        if szm <= 700 and acc > best700[0]:
+            best700 = (acc, model, name)
+        if szm <= 1500 and acc > best1500[0]:
+            best1500 = (acc, model, name)
     print("SUMMARY", json.dumps(results), flush=True)
-    for label, b in (("BEST_LE1500", best_le1500), ("BEST_ANY", best_any)):
+    for label, b in (("BEST_LE700", best700), ("BEST_LE1500", best1500)):
         if b[1] is not None:
-            acc, model, tag = b
+            acc, model, name = b
             js = json.dumps(model, separators=(",", ":"))
-            print(f"{label} tag={tag} size={model_size(model)} acc5={acc:.4f}", flush=True)
+            print(f"{label} name={name} size={model_size(model)} acc5={acc:.4f}", flush=True)
             print(f"BEGIN_MODEL_B64_{label}")
             print(base64.b64encode(js.encode()).decode())
             print(f"END_MODEL_B64_{label}", flush=True)
