@@ -316,6 +316,30 @@ def ds_spec_act(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu", bia
     return ds_spec(C1, C2, bits=bits, bbits=bbits, pool=pool, k1=k1, k2=k2, act=act, bias=bias, bias_bits=bias_bits)
 
 
+def mk_spec_mixed(C1, C2, wbits, bbits, act="tanh", bits_override=None):
+    wb = [8, 8, 8, 8, 8] if bits_override == 8 else list(wbits)
+    bb = [8, 8, 8, 8, 8] if bits_override == 8 else list(bbits)
+    cfg = [("w0", 1, C1, 3, 1), ("w1", C1, C1, 3, C1), ("w2", C1, C2, 1, 1), ("w3", C2, C2, 3, C2)]
+    L = []
+    for i, (nm, inp, out, k, g) in enumerate(cfg):
+        d = {"op": "conv", "in": inp, "out": out, "k": k, "pad": k // 2, "weight": nm, "bits": wb[i]}
+        if g != 1:
+            d["groups"] = g
+        if bb[i] is not None:
+            d["bias"] = "b" + nm
+            d["bbits"] = bb[i]
+        L += [d, {"op": act}]
+        if i == 0:
+            L.append({"op": "maxpool", "size": 2})
+    L.append({"op": "maxpool", "size": "all"})
+    d = {"op": "dense", "in": C2, "out": 10, "weight": "wd", "bits": wb[4]}
+    if bb[4] is not None:
+        d["bias"] = "bwd"
+        d["bbits"] = bb[4]
+    L.append(d)
+    return L
+
+
 def shared_spec(
     C, iters=3, bits=1, bbits=4, midpool=False, pool="max", dshare=True, pshare=True
 ):
@@ -607,45 +631,40 @@ if __name__ == "__main__":
         {"op": "relu"}, {"op": "maxpool", "size": "all"},
         {"op": "dense", "in": 64, "out": 10, "weight": "dw", "bias": "db", "bits": 8, "bbits": 8},
     ]
-    teacher, _ = run_train(tspec, xt, yt, steps=9000, teacher=None, kd=0, fkd=0, float_mode=True, lr=2e-3, tag="TEACHER", log_every=3000)
+    teacher, _ = run_train(tspec, xt, yt, steps=10000, teacher=None, kd=0, fkd=0, float_mode=True, lr=2e-3, tag="TEACHER", log_every=5000)
     teacher.eval()
     with torch.no_grad():
         ta = sum((teacher(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(5)) / 5
     print("TEACHER ACC", round(ta, 4), flush=True)
 
-    # jobs: (name, C1, C2, act, float_key, spec, qat_steps, qat_lr)
-    jobs = []
-    jobs.append(("C16_24_tanh_b4bb4", 16, 24, "tanh", "A", ds_spec_act(16, 24, bits=4, bbits=4, act="tanh"), 14000, 3e-4))
-    jobs.append(("C17_26_tanh_b4bb3", 17, 26, "tanh", "B", ds_spec_act(17, 26, bits=4, bbits=3, act="tanh"), 16000, 3e-4))
-    jobs.append(("C17_25_tanh_b4bb4", 17, 25, "tanh", "C", ds_spec_act(17, 25, bits=4, bbits=4, act="tanh"), 14000, 3e-4))
-    jobs.append(("C18_26_tanh_b4_bb3_part", 18, 26, "tanh", "D", ds_spec_act(18, 26, bits=4, act="tanh", bias_bits=[3, None, 3, None, 3]), 14000, 3e-4))
-    jobs.append(("C18_26_tanh_b4_nobias", 18, 26, "tanh", "D", ds_spec_act(18, 26, bits=4, act="tanh", bias=False), 12000, 3e-4))
-    jobs.append(("C16_24_relu_b4bb4", 16, 24, "relu", "E", ds_spec_act(16, 24, bits=4, bbits=4, act="relu"), 12000, 3e-4))
-    archs = {
-        "A": (16, 24, "tanh"),
-        "B": (17, 26, "tanh"),
-        "C": (17, 25, "tanh"),
-        "D": (18, 26, "tanh"),
-        "E": (16, 24, "relu"),
-    }
+    # (name, C1, C2, wbits, bbits, qat_steps, lr, seed)
+    jobs = [
+        ("M1_C17_26_33534", 17, 26, (3, 3, 5, 3, 4), (4, 4, 4, 4, 4), 14000, 3e-4, 0),
+        ("M2_C20_26_33434bb3", 20, 26, (3, 3, 4, 3, 4), (3, 3, 3, 3, 3), 14000, 3e-4, 0),
+        ("M3_C19_27_33434bb3", 19, 27, (3, 3, 4, 3, 4), (3, 3, 3, 3, 3), 14000, 3e-4, 0),
+        ("M4_C18_26_43434", 18, 26, (4, 3, 4, 3, 4), (4, 4, 4, 4, 4), 14000, 3e-4, 0),
+        ("M5_C17_26_33435", 17, 26, (3, 3, 4, 3, 5), (4, 4, 4, 4, 4), 14000, 3e-4, 0),
+        ("R1_C16_24_b4_s2", 16, 24, (4, 4, 4, 4, 4), (4, 4, 4, 4, 4), 14000, 3e-4, 2),
+        ("R2_C16_24_b4_s3_long", 16, 24, (4, 4, 4, 4, 4), (4, 4, 4, 4, 4), 24000, 2.5e-4, 3),
+    ]
     fcache = {}
     results = []
     best700 = (-1, None, None)
-    best1500 = (-1, None, None)
-    for name, C1, C2, act, fkey, sp, ssteps, qlr in jobs:
+    for name, C1, C2, wbits, bbits, ssteps, qlr, seed in jobs:
+        sp = mk_spec_mixed(C1, C2, wbits, bbits, act="tanh")
         sz = spec_size(sp)
+        fkey = (C1, C2, seed)
         if fkey not in fcache:
-            FC1, FC2, Fact = archs[fkey]
-            spf = ds_spec_act(FC1, FC2, bits=8, bbits=8, act=Fact, bias=True)
-            fnet, _ = run_train(spf, xt, yt, steps=14000, teacher=teacher, kd=0.4, temp=1.5, fkd=0, float_mode=True, lr=2e-3, tag=f"F_{fkey}_{FC1}_{FC2}_{Fact}", log_every=7000)
+            spf = mk_spec_mixed(C1, C2, wbits, bbits, act="tanh", bits_override=8)
+            fnet, _ = run_train(spf, xt, yt, steps=14000, seed=seed, teacher=teacher, kd=0.4, temp=1.5, fkd=0, float_mode=True, lr=2e-3, tag=f"F_C{C1}_{C2}_s{seed}", log_every=7000)
             fnet.eval()
             with torch.no_grad():
                 fa = sum((fnet(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(5)) / 5
-            print(f"FLOAT {fkey} C{FC1}_{FC2}_{Fact} acc {fa:.4f}", flush=True)
+            print(f"FLOAT C{C1}_{C2} s{seed} acc {fa:.4f}", flush=True)
             fcache[fkey] = {k: v.cpu() for k, v in fnet.state_dict().items()}
         fstate = fcache[fkey]
-        print(f"===== QAT {name} size={sz} =====", flush=True)
-        snet, best = run_train(sp, xt, yt, steps=ssteps, teacher=teacher, kd=0.4, temp=1.5, fkd=0,
+        print(f"===== QAT {name} size={sz} lr={qlr} steps={ssteps} seed={seed} =====", flush=True)
+        snet, best = run_train(sp, xt, yt, steps=ssteps, seed=seed, teacher=teacher, kd=0.4, temp=1.5, fkd=0,
                                init_state=fstate, lr=qlr, tag=name, log_every=2000)
         if best[1] is None:
             continue
@@ -658,14 +677,11 @@ if __name__ == "__main__":
         print("RESULT", json.dumps(rec), flush=True)
         if szm <= 700 and acc > best700[0]:
             best700 = (acc, model, name)
-        if szm <= 1500 and acc > best1500[0]:
-            best1500 = (acc, model, name)
     print("SUMMARY", json.dumps(results), flush=True)
-    for label, b in (("BEST_LE700", best700), ("BEST_LE1500", best1500)):
-        if b[1] is not None:
-            acc, model, name = b
-            js = json.dumps(model, separators=(",", ":"))
-            print(f"{label} name={name} size={model_size(model)} acc5={acc:.4f}", flush=True)
-            print(f"BEGIN_MODEL_B64_{label}")
-            print(base64.b64encode(js.encode()).decode())
-            print(f"END_MODEL_B64_{label}", flush=True)
+    if best700[1] is not None:
+        acc, model, name = best700
+        js = json.dumps(model, separators=(",", ":"))
+        print(f"BEST_LE700 name={name} size={model_size(model)} acc5={acc:.4f}", flush=True)
+        print("BEGIN_MODEL_B64_BEST_LE700")
+        print(base64.b64encode(js.encode()).decode())
+        print("END_MODEL_B64_BEST_LE700", flush=True)
