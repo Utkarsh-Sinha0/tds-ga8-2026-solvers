@@ -71,7 +71,7 @@ def prepare_data():
         "test-images-idx3-ubyte.gz",
         "test-labels-idx1-ubyte.gz",
     ]:
-        dl(BASE_BAL + n, os.path.join(DATA_DIR, n))
+        dl(BASE_BAL + n, os.path.join(DATA_DIR, "emnist-balanced-" + n))
     for n in [
         "mapping.txt",
         "train-images-idx3-ubyte.gz",
