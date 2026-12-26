@@ -1,0 +1,8 @@
+name = "tds-ga8-merkle"
+main = "index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tds-ga8-state"
+database_id = "84de3405-7d1f-4642-b92e-6e23695d30e3"
