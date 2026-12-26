@@ -286,70 +286,24 @@ def spec_size(spec):
     return total
 
 
-def ds_spec(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, dens_bits=None):
+def ds_spec(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu"):
     L = [
-        {
-            "op": "conv",
-            "in": 1,
-            "out": C1,
-            "k": k1,
-            "pad": k1 // 2,
-            "weight": "w0",
-            "bits": bits,
-            "bias": "b0",
-            "bbits": bbits,
-        },
-        {"op": "relu"},
-        {"op": "maxpool", "size": 2},
-        {
-            "op": "conv",
-            "in": C1,
-            "out": C1,
-            "k": k2,
-            "pad": k2 // 2,
-            "groups": C1,
-            "weight": "w1",
-            "bits": bits,
-            "bias": "b1",
-            "bbits": bbits,
-        },
-        {"op": "relu"},
-        {
-            "op": "conv",
-            "in": C1,
-            "out": C2,
-            "k": 1,
-            "weight": "w2",
-            "bits": bits,
-            "bias": "b2",
-            "bbits": bbits,
-        },
-        {"op": "relu"},
-        {
-            "op": "conv",
-            "in": C2,
-            "out": C2,
-            "k": k2,
-            "pad": k2 // 2,
-            "groups": C2,
-            "weight": "w3",
-            "bits": bits,
-            "bias": "b3",
-            "bbits": bbits,
-        },
-        {"op": "relu"},
+        {"op": "conv", "in": 1, "out": C1, "k": k1, "pad": k1 // 2, "weight": "w0", "bits": bits, "bias": "b0", "bbits": bbits},
+        {"op": act}, {"op": "maxpool", "size": 2},
+        {"op": "conv", "in": C1, "out": C1, "k": k2, "pad": k2 // 2, "groups": C1, "weight": "w1", "bits": bits, "bias": "b1", "bbits": bbits},
+        {"op": act},
+        {"op": "conv", "in": C1, "out": C2, "k": 1, "weight": "w2", "bits": bits, "bias": "b2", "bbits": bbits},
+        {"op": act},
+        {"op": "conv", "in": C2, "out": C2, "k": k2, "pad": k2 // 2, "groups": C2, "weight": "w3", "bits": bits, "bias": "b3", "bbits": bbits},
+        {"op": act},
         {"op": pool + "pool", "size": "all"},
-        {
-            "op": "dense",
-            "in": C2,
-            "out": 10,
-            "weight": "wd",
-            "bits": dens_bits or bits,
-            "bias": "bd",
-            "bbits": bbits,
-        },
+        {"op": "dense", "in": C2, "out": 10, "weight": "wd", "bits": bits, "bias": "bd", "bbits": bbits},
     ]
     return L
+
+
+def ds_spec_act(C1, C2, bits=1, bbits=4, pool="max", k1=3, k2=3, act="relu"):
+    return ds_spec(C1, C2, bits=bits, bbits=bbits, pool=pool, k1=k1, k2=k2, act=act)
 
 
 def shared_spec(
@@ -621,156 +575,65 @@ def run_train(
 if __name__ == "__main__":
     xb_g, yb_g, xc_g, yc_global, cls_idx_g, xt, yt = prepare_data()
     print("data", xc_g.shape, "test", xt.shape, flush=True)
-    # Big teacher (32-64-64) trained on byclass data with KD self? just hard labels soft
     tspec = [
-        {
-            "op": "conv",
-            "in": 1,
-            "out": 32,
-            "k": 3,
-            "pad": 1,
-            "weight": "c1w",
-            "bias": "c1b",
-            "bits": 8,
-            "bbits": 8,
-        },
+        {"op": "conv", "in": 1, "out": 32, "k": 3, "pad": 1, "weight": "c1w", "bias": "c1b", "bits": 8, "bbits": 8},
+        {"op": "relu"}, {"op": "maxpool", "size": 2},
+        {"op": "conv", "in": 32, "out": 64, "k": 3, "pad": 1, "weight": "c2w", "bias": "c2b", "bits": 8, "bbits": 8},
         {"op": "relu"},
-        {"op": "maxpool", "size": 2},
-        {
-            "op": "conv",
-            "in": 32,
-            "out": 64,
-            "k": 3,
-            "pad": 1,
-            "weight": "c2w",
-            "bias": "c2b",
-            "bits": 8,
-            "bbits": 8,
-        },
-        {"op": "relu"},
-        {
-            "op": "conv",
-            "in": 64,
-            "out": 64,
-            "k": 3,
-            "pad": 1,
-            "weight": "c3w",
-            "bias": "c3b",
-            "bits": 8,
-            "bbits": 8,
-        },
-        {"op": "relu"},
-        {"op": "maxpool", "size": "all"},
-        {
-            "op": "dense",
-            "in": 64,
-            "out": 10,
-            "weight": "dw",
-            "bias": "db",
-            "bits": 8,
-            "bbits": 8,
-        },
+        {"op": "conv", "in": 64, "out": 64, "k": 3, "pad": 1, "weight": "c3w", "bias": "c3b", "bits": 8, "bbits": 8},
+        {"op": "relu"}, {"op": "maxpool", "size": "all"},
+        {"op": "dense", "in": 64, "out": 10, "weight": "dw", "bias": "db", "bits": 8, "bbits": 8},
     ]
-    teacher, _ = run_train(
-        tspec,
-        xt,
-        yt,
-        steps=5000,
-        teacher=None,
-        kd=0,
-        fkd=0,
-        float_mode=True,
-        lr=2e-3,
-        tag="TEACHER",
-        log_every=2500,
-    )
+    teacher, _ = run_train(tspec, xt, yt, steps=5000, teacher=None, kd=0, fkd=0, float_mode=True, lr=2e-3, tag="TEACHER", log_every=2500)
     with torch.no_grad():
-        ta = (
-            sum(
-                (
-                    (teacher(nudge2(xt).to(DEV)).argmax(1).cpu() == yt)
-                    .float()
-                    .mean()
-                    .item()
-                )
-                for _ in range(3)
-            )
-            / 3
-        )
+        ta = sum((teacher(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(3)) / 3
     print("TEACHER ACC", round(ta, 4), flush=True)
 
-    queue = [
-        ("ds_b4_C8_9", ds_spec(8, 9, bits=4, bbits=4), 4, 6, 10),
-        ("ds_b3_C10_11", ds_spec(10, 11, bits=3, bbits=4), 3, 6, 10),
-        ("ds_b2_C14_14", ds_spec(14, 14, bits=2, bbits=4), 2, 6, 12),
-        ("ds_b1_C22_23", ds_spec(22, 23, bits=1, bbits=4), 1, 6, 14),
-        ("sh_b4_C10_i3", shared_spec(10, 3, bits=4, bbits=4), 4, 6, 10),
-        ("sh_b3_C12_i3", shared_spec(12, 3, bits=3, bbits=4), 3, 6, 10),
-        ("sh_b2_C16_i3", shared_spec(16, 3, bits=2, bbits=4), 2, 6, 12),
-        ("sh_b1_C26_i3", shared_spec(26, 3, bits=1, bbits=4), 1, 6, 14),
+    archs = [
+        ("C14_20_relu", 14, 20, "relu"),
+        ("C14_20_tanh", 14, 20, "tanh"),
+        ("C16_24_relu", 16, 24, "relu"),
+        ("C18_26_tanh", 18, 26, "tanh"),
+        ("C20_28_relu", 20, 28, "relu"),
     ]
-    global_best = (-1, None, None)
-    for name, spec, bits, fsteps, ssteps in queue:
-        sz = spec_size(spec)
-        print(f"===== {name} size={sz} =====", flush=True)
-        if sz > 260:
-            print("SKIP >260", flush=True)
-            continue
-        fspec = copy.deepcopy(spec)
-        for l in fspec:
-            if "bits" in l:
-                l["bits"] = 8
-            if "bbits" in l:
-                l["bbits"] = 8
-        fnet, _ = run_train(
-            fspec,
-            xt,
-            yt,
-            steps=fsteps * 1000,
-            teacher=teacher,
-            kd=0.5,
-            fkd=0,
-            float_mode=True,
-            lr=2e-3,
-            tag=name + "_float",
-            log_every=fsteps * 1000,
-        )
+    best_le1500 = (-1, None, None)
+    best_any = (-1, None, None)
+    results = []
+    for name, C1, C2, act in archs:
+        spf = ds_spec_act(C1, C2, bits=8, bbits=8, act=act)
+        fnet, _ = run_train(spf, xt, yt, steps=12000, teacher=teacher, kd=0.4, temp=1.5, fkd=0, float_mode=True, lr=2e-3, tag=name + "_F", log_every=6000)
+        fnet.eval()
+        with torch.no_grad():
+            fa = sum((fnet(nudge2(xt).to(DEV)).argmax(1).cpu() == yt).float().mean().item() for _ in range(5)) / 5
+        print(f"FLOAT {name} acc {fa:.4f}", flush=True)
         fstate = {k: v.cpu() for k, v in fnet.state_dict().items()}
-        snet, best = run_train(
-            spec,
-            xt,
-            yt,
-            steps=ssteps * 1000,
-            teacher=teacher,
-            fteacher=fnet,
-            kd=0.5,
-            fkd=0.25,
-            init_state=fstate,
-            lr=1.5e-3,
-            tag=name,
-            log_every=2500,
-        )
-        if best[1] is not None:
+        for bits in (5, 4):
+            sp = ds_spec_act(C1, C2, bits=bits, bbits=4, act=act)
+            sz = spec_size(sp)
+            if sz > 1500:
+                continue
+            tag = f"{name}_b{bits}_{sz}"
+            print(f"===== QAT {tag} =====", flush=True)
+            snet, best = run_train(sp, xt, yt, steps=8000, teacher=teacher, kd=0.4, temp=1.5, fkd=0,
+                                   init_state=fstate, lr=4e-4, tag=tag, log_every=2000)
+            if best[1] is None:
+                continue
             model = best[1]
             acc, per = eval_exact(model, xt, yt, draws=5)
             szm = model_size(model)
-            print(
-                f"RESULT {name} size={szm} acc5={acc:.4f} per={per} ops={count_ops(model)}",
-                flush=True,
-            )
-            if acc > global_best[0]:
-                global_best = (acc, model, name)
-    if global_best[1] is not None:
-        js = json.dumps(global_best[1], separators=(",", ":"))
-        print(
-            "BEST_NAME",
-            global_best[2],
-            "ACC",
-            global_best[0],
-            "SIZE",
-            model_size(global_best[1]),
-            flush=True,
-        )
-        print("BEGIN_MODEL_B64")
-        print(base64.b64encode(js.encode()).decode())
-        print("END_MODEL_B64", flush=True)
+            rec = dict(tag=tag, size=szm, acc=acc, per=per, ops=count_ops(model), layers=len(model["layers"]))
+            results.append(rec)
+            print("RESULT", json.dumps(rec), flush=True)
+            if acc > best_le1500[0]:
+                best_le1500 = (acc, model, tag)
+            if acc > best_any[0]:
+                best_any = (acc, model, tag)
+    print("SUMMARY", json.dumps(results), flush=True)
+    for label, b in (("BEST_LE1500", best_le1500), ("BEST_ANY", best_any)):
+        if b[1] is not None:
+            acc, model, tag = b
+            js = json.dumps(model, separators=(",", ":"))
+            print(f"{label} tag={tag} size={model_size(model)} acc5={acc:.4f}", flush=True)
+            print(f"BEGIN_MODEL_B64_{label}")
+            print(base64.b64encode(js.encode()).decode())
+            print(f"END_MODEL_B64_{label}", flush=True)
